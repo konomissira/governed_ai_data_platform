@@ -1,4 +1,5 @@
 import os
+import time
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
@@ -17,6 +18,26 @@ logger = logging.getLogger(__name__)
 # Module-level placeholders initialised during lifespan startup
 bq_client: BigQueryClient = None
 ai_router: IntentRouter = None
+
+MAX_QUESTION_LENGTH = 300
+
+REFUSAL_MESSAGES = {
+    "unsupported_topic": (
+        "I can only answer questions about overall revenue, sales, orders and items sold."
+    ),
+    "unsupported_filter": (
+        "I can only filter by one Sales Organization code (GB01, US01 or DE01) and one "
+        "currency. Dates, comparisons and country names are not supported yet."
+    ),
+    "unknown_value": (
+        "I don't recognise that Sales Organization or currency. "
+        "The Sales Organizations are GB01, US01 and DE01."
+    ),
+}
+
+# The AI health check makes a real (paid) model call, so its result is cached.
+AI_HEALTH_CACHE_SECONDS = 600
+_ai_health = {"checked_at": None, "ok": False}
 
 
 @asynccontextmanager
@@ -97,6 +118,20 @@ def health_check():
     }
 
 
+@app.get("/health/ai")
+def ai_health_check():
+    """Calls the model for real, so a retired model or expired login shows up here."""
+    now = time.monotonic()
+    checked_at = _ai_health["checked_at"]
+    if checked_at is None or now - checked_at > AI_HEALTH_CACHE_SECONDS:
+        intent = ai_router.extract_intent("What is our total revenue?")
+        _ai_health["ok"] = intent.get("is_supported_question") is True
+        _ai_health["checked_at"] = now
+    if not _ai_health["ok"]:
+        raise HTTPException(status_code=503, detail="AI service unavailable")
+    return {"status": "healthy", "model": ai_router.model_name}
+
+
 @app.post("/api/ask")
 def ask_question(payload: QuestionRequest):
     """
@@ -106,6 +141,7 @@ def ask_question(payload: QuestionRequest):
     1. Vertex AI (Gemini) extracts filter parameters and evaluates if the
        question is supported by the platform (guardrail check).
     2. If unsupported, the request is rejected with a 400 before touching BigQuery.
+       If the AI service itself fails, the caller gets a 503.
     3. If supported, parameters are passed to a pre-written, governed BigQuery SQL query.
     4. The LLM never generates SQL, it only extracts parameters.
 
@@ -124,8 +160,13 @@ def ask_question(payload: QuestionRequest):
             }
         }
     """
-    question = payload.question
-    logger.info(f"Received question: '{question}'")
+    question = payload.question.strip()
+    if not question or len(question) > MAX_QUESTION_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Please ask a question of 1 to {MAX_QUESTION_LENGTH} characters.",
+        )
+    logger.info(f"Received question: {question!r}")
 
     # Step 1: Use Vertex AI to extract parameters and run guardrail check
     intent = ai_router.extract_intent(question)
@@ -133,15 +174,18 @@ def ask_question(payload: QuestionRequest):
 
     # --- GUARDRAIL CHECK ---
     # Blocks unsupported questions before they ever touch BigQuery.
-    # Safe by design — is_supported_question defaults to False on any AI failure.
+    # An AI failure is reported as an outage, never as an unsupported question.
     if not intent.get("is_supported_question"):
-        logger.warning(f"Blocked unsupported question: '{question}'")
+        reason = intent.get("reason")
+        if reason == "service_error":
+            raise HTTPException(
+                status_code=503,
+                detail="The AI service is temporarily unavailable. Please try again shortly.",
+            )
+        logger.warning(f"Blocked question ({reason}): {question!r}")
         raise HTTPException(
             status_code=400,
-            detail=(
-                "I currently only have access to filter overall data by Sales Organization "
-                "and Currency. I cannot filter by specific products or answer unrelated questions."
-            ),
+            detail=REFUSAL_MESSAGES.get(reason, REFUSAL_MESSAGES["unsupported_topic"]),
         )
 
     # Step 2: Query the governed dbt Gold table using extracted parameters
@@ -152,7 +196,14 @@ def ask_question(payload: QuestionRequest):
 
     if "error" in result:
         logger.error(f"Data retrieval failed: {result['error']}")
-        raise HTTPException(status_code=500, detail=result["error"])
+        raise HTTPException(
+            status_code=500, detail="The data could not be retrieved. Please try again later."
+        )
+
+    if not result.get("total_orders"):
+        raise HTTPException(
+            status_code=404, detail="No orders were found for those filters."
+        )
 
     return {
         "question": question,
