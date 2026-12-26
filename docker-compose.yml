@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
     # 1. The FastAPI Backend
     governed-ai-api:
@@ -8,12 +6,13 @@ services:
             dockerfile: Dockerfile
         container_name: governed-ai-api
         ports:
-            - "8000:8000"
+            # Reachable only from this machine. The frontend reaches the backend
+            # through Docker's internal network, so the internet never needs this port.
+            - "127.0.0.1:8000:8000"
         env_file:
             - .env
         environment:
             - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/gcp-service-account-key.json
-            - GRPC_DNS_RESOLVER=native
         volumes:
             - ./gcp-service-account-key.json:/app/credentials/gcp-service-account-key.json:ro
         restart: unless-stopped
